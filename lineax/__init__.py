@@ -65,6 +65,7 @@ from ._solver import (
     SVD as SVD,
     Triangular as Triangular,
     Tridiagonal as Tridiagonal,
+    TruncatedCG as TruncatedCG,
 )
 from ._tags import (
     diagonal_tag as diagonal_tag,

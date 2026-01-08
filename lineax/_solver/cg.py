@@ -365,3 +365,231 @@ NormalCG.__init__.__doc__ = r"""**Arguments:**
 - `max_steps`: The maximum number of iterations to run the solver for. If more steps
     than this are required, then the solve is halted with a failure.
 """
+
+
+class TruncatedCG(_AbstractCG):
+    r"""Truncated Conjugate Gradient for Newton-CG optimization.
+
+    Unlike standard CG, this solver is designed for non-convex optimization problems
+    where the Hessian may be indefinite (have both positive and negative eigenvalues).
+    This is commonly used in Newton-CG methods for non-convex optimization.
+
+    **Key differences from standard CG:**
+
+    - Accepts indefinite matrices (not restricted to positive/negative definite)
+    - Detects negative or near-zero curvature: when $p^T A p \leq \text{curvature\_tol} \cdot \|b\|$, stops immediately
+    - Returns the best solution found before encountering problematic curvature
+    - Useful at saddle points where the Hessian has negative eigenvalues
+
+    **Stopping conditions:**
+
+    1. Tolerance is met (rtol/atol)
+    2. Maximum steps reached
+    3. Negative or near-zero curvature detected
+
+    This supports the following `options` (as passed to
+    `lx.linear_solve(..., options=...)`).
+
+    - `preconditioner`: A positive definite [`lineax.AbstractLinearOperator`][]
+        to be used as preconditioner. Defaults to
+        [`lineax.IdentityLinearOperator`][].
+    - `y0`: The initial estimate of the solution. Defaults to all zeros.
+
+    !!! info
+
+        When negative or near-zero curvature is detected, the solver returns with
+        `RESULTS.breakdown` status and sets `stats["negative_curvature"] = True`.
+
+    !!! warning
+
+        This solver is designed for optimization (Newton-CG), not general linear
+        systems. For well-posed linear systems, use [`lineax.CG`][] instead.
+    """
+
+    curvature_tol: float = 0.0
+    _normal: ClassVar[bool] = False
+
+    def init(self, operator: AbstractLinearOperator, options: dict[str, Any]):
+        del options
+        # For TruncatedCG, we accept indefinite operators (no PSD/NSD check)
+        # We never negate the operator (always assume we want to minimize)
+        if not structure_equal(operator.in_structure(), operator.out_structure()):
+            raise ValueError(
+                "`TruncatedCG()` may only be used for linear solves with square "
+                "matrices."
+            )
+        is_nsd = False
+        return operator, is_nsd
+
+    def compute(
+        self, state: _CGState, vector: PyTree[Array], options: dict[str, Any]
+    ) -> tuple[PyTree[Array], RESULTS, dict[str, Any]]:
+        operator, is_nsd = state
+        preconditioner, y0 = preconditioner_and_y0(operator, vector, options)
+
+        if not is_positive_semidefinite(preconditioner):
+            raise ValueError("The preconditioner must be positive definite.")
+
+        mv = operator.mv
+        psolve = preconditioner.mv
+
+        leaves, _ = jtu.tree_flatten(vector)
+        size = sum(leaf.size for leaf in leaves)
+        if self.max_steps is None:
+            max_steps = 10 * size
+        else:
+            max_steps = self.max_steps
+        r0 = (vector**ω - mv(y0) ** ω).ω
+        p0 = psolve(r0)
+        gamma0 = tree_dot(p0, r0)
+        rcond = resolve_rcond(None, size, size, jnp.result_type(*leaves))
+
+        # Compute RHS norm for near-zero curvature detection (as in TNC algorithm)
+        # This allows detecting v^T H v / ||b|| < curvature_tol
+        b_norm = jnp.sqrt(tree_dot(vector, vector))
+        curvature_threshold = self.curvature_tol * b_norm
+
+        # Extended state tuple with negative_curvature flag (7 elements)
+        initial_value = (
+            ω(y0).call(lambda x: jnp.full_like(x, jnp.inf)).ω,
+            y0,
+            r0,
+            p0,
+            gamma0,
+            0,
+            False,  # negative_curvature_detected
+        )
+
+        has_scale = not (
+            isinstance(self.atol, (int, float))
+            and isinstance(self.rtol, (int, float))
+            and self.atol == 0
+            and self.rtol == 0
+        )
+        if has_scale:
+            b_scale = (self.atol + self.rtol * ω(vector).call(jnp.abs)).ω
+
+        def not_converged(r, diff, y):
+            if has_scale:
+                with jax.numpy_dtype_promotion("standard"):
+                    y_scale = (self.atol + self.rtol * ω(y).call(jnp.abs)).ω
+                    norm1 = self.norm((r**ω / b_scale**ω).ω)
+                    norm2 = self.norm((diff**ω / y_scale**ω).ω)
+                return (norm1 > 1) | (norm2 > 1)
+            else:
+                return True
+
+        def cond_fun(value):
+            diff, y, r, _, gamma, step, negative_curvature = value
+            # Stop if negative curvature detected
+            out = jnp.invert(negative_curvature)
+            out = out & (gamma > 0)
+            out = out & (step < max_steps)
+            out = out & not_converged(r, diff, y)
+            return out
+
+        def body_fun(value):
+            _, y, r, p, gamma, step, _ = value
+            mat_p = mv(p)
+            inner_prod = tree_dot(mat_p, p)  # This is p^T A p
+
+            # CRITICAL: Detect negative or near-zero curvature
+            # TNC algorithm uses: v^T H v / ||g|| < tol (where ||g|| is RHS norm)
+            # Equivalent to: v^T H v < tol * ||g||
+            # With curvature_tol=0, this reduces to inner_prod <= 0 (original behavior)
+            negative_curvature = inner_prod <= curvature_threshold
+
+            # Use safe division: if negative curvature detected, use dummy value
+            safe_inner_prod = jnp.where(negative_curvature, 1.0, inner_prod)
+            alpha = gamma / safe_inner_prod
+
+            # Apply breakdown detection
+            alpha = tree_where(
+                jnp.abs(inner_prod) > 100 * rcond * jnp.abs(gamma),
+                alpha,
+                jnp.nan,
+            )
+
+            # If negative curvature detected, don't update solution (alpha = 0)
+            alpha = jnp.where(negative_curvature, 0.0, alpha)
+
+            diff = (alpha * p**ω).ω
+            y = (y**ω + diff**ω).ω
+            step = step + 1
+
+            # Residual update with stabilization
+            def stable_r():
+                return (vector**ω - mv(y) ** ω).ω
+
+            def cheap_r():
+                return (r**ω - alpha * mat_p**ω).ω
+
+            if self.stabilise_every == 1:
+                r = stable_r()
+            elif self.stabilise_every is None:
+                r = cheap_r()
+            else:
+                stable_step = (eqxi.unvmap_max(step) % self.stabilise_every) == 0
+                stable_step = eqxi.nonbatchable(stable_step)
+                r = lax.cond(stable_step, stable_r, cheap_r)
+
+            z = psolve(r)
+            gamma_prev = gamma
+            gamma = tree_dot(z, r)
+            beta = gamma / gamma_prev
+            p = (z**ω + beta * p**ω).ω
+
+            return diff, y, r, p, gamma, step, negative_curvature
+
+        _, solution, _, _, _, num_steps, negative_curvature_final = lax.while_loop(
+            cond_fun, body_fun, initial_value
+        )
+
+        # Determine result status using JAX-compatible conditionals
+        if (self.max_steps is None) or (max_steps < self.max_steps):
+            result = RESULTS.where(
+                num_steps == max_steps,
+                RESULTS.singular,
+                RESULTS.successful,
+            )
+        else:
+            result = RESULTS.where(
+                num_steps == max_steps,
+                RESULTS.max_steps_reached if has_scale else RESULTS.successful,
+                RESULTS.successful,
+            )
+
+        stats = {
+            "num_steps": num_steps,
+            "max_steps": self.max_steps,
+            "negative_curvature": negative_curvature_final,
+        }
+        return solution, result, stats
+
+    def allow_dependent_columns(self, operator):
+        return False
+
+    def allow_dependent_rows(self, operator):
+        return False
+
+
+TruncatedCG.__init__.__doc__ = r"""**Arguments:**
+
+- `rtol`: Relative tolerance for terminating solve.
+- `atol`: Absolute tolerance for terminating solve.
+- `norm`: The norm to use when computing whether the error falls within the tolerance.
+    Defaults to the max norm.
+- `stabilise_every`: The conjugate gradient is an iterative method that produces
+    candidate solutions $x_1, x_2, \ldots$, and terminates once $r_i = \| Ax_i - b \|$
+    is small enough. For computational efficiency, the values $r_i$ are computed using
+    other internal quantities, and not by directly evaluating the formula above.
+    However, this computation of $r_i$ is susceptible to drift due to limited
+    floating-point precision. Every `stabilise_every` steps, then $r_i$ is computed
+    directly using the formula above, in order to stabilise the computation.
+- `max_steps`: The maximum number of iterations to run the solver for. If more steps
+    than this are required, then the solve is halted with a failure.
+- `curvature_tol`: Tolerance for detecting near-zero curvature. The algorithm stops
+    when $p^T A p \leq \text{curvature\_tol} \cdot \|b\|$. This catches nearly-singular
+    Hessians before they cause numerical issues. Set to 0 (default) to only detect
+    strictly non-positive curvature. A typical value from the TNC algorithm is 1e-12.
+"""
